@@ -4,6 +4,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 import "NazoriLogic.js" as NazoriLogic
+import "RoughLogic.js" as RoughLogic
+import "RoughDictionary.js" as RoughDictionary
 
 ApplicationWindow {
     id: window
@@ -39,6 +41,17 @@ ApplicationWindow {
     property bool inCancelZone: false
     property bool sendFailed: false
     property var tracePoints: []       // [{x, y}] in board units
+
+    // --- accuracy mode: word-level pending + dictionary scoring ---
+    // The whole trace is held (nothing sent while tracing); on release
+    // the top dictionary candidate is sent, or a candidate bar is shown
+    // when the top1-top2 margin is small / the word looks unknown.
+    property bool accuracyTrace: false
+    property var accuracySamples: []   // [{t, x, y}] relative ms
+    property var roughScorer: null     // created lazily (dictionary size)
+    property var candidateChoices: []  // candidates awaiting selection
+    property string candidatePreview: ""
+    property real lastCandidateMs: 0
     // Auxiliary key held down (tap-only keys), "" when none.
     property string auxHeldId: ""
 
@@ -93,6 +106,13 @@ ApplicationWindow {
             showMessage("キー配列の定義に問題があります: " + errors.join("; "))
         KeyboardBridge.checkStatus()
         KeyboardBridge.flushPendingKwinMessage()
+        if (KeyboardBridge.sendMode === "accuracy")
+            scorerWarmTimer.start()
+        if (RoughDictionary.ROUGH_DICTIONARY_INFO.entries < 1000)
+            showMessage("精度優先モードの辞書は種辞書（"
+                + RoughDictionary.ROUGH_DICTIONARY_INFO.entries
+                + "語）のみです。tools/generate-dictionary.py で"
+                + "Mozc辞書を生成して再ビルドすると語彙が増えます")
     }
 
     function showMessage(text) {
@@ -103,6 +123,14 @@ ApplicationWindow {
         id: messageTimer
         interval: 6000
         onTriggered: window.messageText = ""
+    }
+    // Dictionary indexing takes ~1s in the QML JS engine with the full
+    // Mozc dictionary; warm it shortly after startup / mode switch so
+    // the first accuracy trace does not pay for it.
+    Timer {
+        id: scorerWarmTimer
+        interval: 300
+        onTriggered: window.ensureScorer()
     }
     Timer {
         id: flashTimer
@@ -150,7 +178,46 @@ ApplicationWindow {
         const order = ["immediate", "standard", "accuracy"]
         const i = order.indexOf(KeyboardBridge.sendMode)
         KeyboardBridge.sendMode = order[(i + 1) % order.length]
+        if (KeyboardBridge.sendMode === "accuracy")
+            scorerWarmTimer.restart()
         showMessage("送信: " + sendModeLabel() + "（次のなぞりから反映）")
+    }
+
+    // --- accuracy mode (dictionary scoring) -----------------------------
+    function ensureScorer() {
+        if (!roughScorer)
+            roughScorer = RoughLogic.createScorer(
+                RoughDictionary.ROUGH_DICTIONARY)
+        return roughScorer
+    }
+    function clearCandidates() {
+        candidateChoices = []
+        candidatePreview = ""
+    }
+    function sendChosen(word) {
+        clearCandidates()
+        clearPreview()
+        if (KeyboardBridge.inputEnabled)
+            KeyboardBridge.typeText(word)
+        else
+            showMessage("入力バックエンドが利用できないため送信できません")
+    }
+    // Throttled top-candidate preview while tracing in accuracy mode.
+    function updateCandidatePreview() {
+        if (!accuracyTrace || accuracySamples.length < 8)
+            return
+        const now = Date.now()
+        if (now - lastCandidateMs < 200)
+            return
+        lastCandidateMs = now
+        const result = ensureScorer().rank(accuracySamples, {
+            deterministic: pendingPreview, limit: 3, preview: true
+        })
+        const dict = result.candidates.filter(function(c) {
+            return !c.fallback
+        })
+        if (dict.length > 0)
+            candidatePreview = dict[0].reading + "（" + dict[0].word + "）"
     }
 
     // --- decoder wiring -------------------------------------------------
@@ -189,6 +256,13 @@ ApplicationWindow {
     function onDecoderEvent(ev) {
         recordDecoderEvent(ev)
         if (ev.type === "commit") {
+            if (accuracyTrace) {
+                // Word-level pending: nothing is sent while tracing.
+                // The deterministic sequence is only a fallback /
+                // hybrid-scoring input; finishTrace() sends the chosen
+                // candidate once the finger lifts.
+                return
+            }
             // Sequential send: each confirmed key goes out as soon as the
             // decoder releases it from the pending region.
             if (KeyboardBridge.inputEnabled) {
@@ -214,9 +288,16 @@ ApplicationWindow {
     }
 
     function startTrace(bx, by, source) {
+        accuracyTrace = KeyboardBridge.sendMode === "accuracy"
+        accuracySamples = []
+        clearCandidates()
+        lastCandidateMs = 0
         decoder = NazoriLogic.createDecoder({
             preset: KeyboardBridge.sensitivityPreset,
             sendMode: KeyboardBridge.sendMode,
+            // Accuracy mode holds the whole word; other modes use the
+            // send mode's pending size.
+            holdKeys: accuracyTrace ? 999 : undefined,
             onEvent: function(ev) { window.onDecoderEvent(ev) }
         })
         tracing = true
@@ -237,6 +318,8 @@ ApplicationWindow {
         recordPreset = KeyboardBridge.sensitivityPreset
         recordSendMode = KeyboardBridge.sendMode
         recordSample(bx, by)
+        if (accuracyTrace)
+            accuracySamples.push({ t: 0, x: bx, y: by })
         decoder.begin({ t: Date.now(), x: bx, y: by, device: source })
         updateCurrent(bx, by)
         addTracePoint(bx, by)
@@ -248,6 +331,12 @@ ApplicationWindow {
         lastBoardX = bx
         lastBoardY = by
         recordSample(bx, by)
+        if (accuracyTrace) {
+            accuracySamples.push({
+                t: Math.round(Date.now() - recordStartMs), x: bx, y: by
+            })
+            updateCandidatePreview()
+        }
         decoder.push({ t: Date.now(), x: bx, y: by, device: activeSource })
         const snap = decoder.snapshot()
         inCancelZone = snap.inCancelZone
@@ -274,6 +363,47 @@ ApplicationWindow {
             snap = result.snapshot
             isTap = result.tap
         }
+        // Accuracy mode: choose what to send now that the finger lifted.
+        // Confident top candidate -> send it; small margin or unknown
+        // word -> candidate bar (nothing sent yet); tap / very short
+        // deterministic output -> send it as-is (dictionary scoring is
+        // unreliable for 1-2 keys).
+        let accuracySentText = null
+        if (accuracyTrace && !snap.cancelled) {
+            const deterministic = snap.sent + snap.pending
+            if (isTap || deterministic.length <= 2) {
+                accuracySentText = deterministic
+            } else {
+                accuracySamples.push({
+                    t: Math.round(Date.now() - recordStartMs), x: bx, y: by
+                })
+                const decision = ensureScorer().decide(accuracySamples, {
+                    deterministic: deterministic, limit: 5
+                })
+                if (decision.action === "send") {
+                    accuracySentText = decision.candidate.word
+                } else if (decision.action === "choose") {
+                    candidateChoices = decision.candidates
+                    showMessage(decision.unknown
+                        ? "辞書にない語かもしれません。候補を選んでください"
+                        : "候補が近いので選んでください")
+                } else {
+                    accuracySentText = deterministic
+                }
+            }
+            if (accuracySentText !== null && accuracySentText !== "") {
+                if (KeyboardBridge.inputEnabled)
+                    KeyboardBridge.typeText(accuracySentText)
+                else
+                    showMessage("入力バックエンドが利用できないため送信できません")
+            }
+            sentPreview = accuracySentText !== null ? accuracySentText : ""
+            pendingPreview = ""
+            romajiWarn = false
+            candidatePreview = ""
+        }
+        accuracyTrace = false
+        accuracySamples = []
         // Append only if recording is still on: an explicit stop or
         // delete during the trace must not be overridden.
         if (recordThisTrace && KeyboardBridge.traceRecording) {
@@ -296,8 +426,10 @@ ApplicationWindow {
                     sent: snap.sent,
                     pending: snap.pending,
                     discarded: discarded,
-                    finalText: snap.sent
-                               + (snap.cancelled ? "" : snap.pending)
+                    finalText: accuracySentText !== null
+                               ? accuracySentText
+                               : snap.sent
+                                 + (snap.cancelled ? "" : snap.pending)
                 },
                 samples: recordSamples,
                 events: recordEvents,
@@ -360,6 +492,11 @@ ApplicationWindow {
             showMessage("入力バックエンドが利用できません")
             return
         }
+        // Converting/committing while the candidate bar is open first
+        // sends the top candidate, so 変換 acts on the traced word.
+        if (candidateChoices.length > 0
+                && (key.action === "space" || key.action === "enter"))
+            sendChosen(candidateChoices[0].word)
         clearPreview()
         if (key.action === "space")
             KeyboardBridge.sendKey("KEY_SPACE")
@@ -451,7 +588,14 @@ ApplicationWindow {
                     textFormat: Text.RichText
                     font.pixelSize: 20
                     color: "#aebbd0"
-                    text: (window.sentPreview === "" && window.pendingPreview === "")
+                    text: window.candidateChoices.length > 0
+                        ? "候補を選んでください"
+                        : (window.accuracyTrace
+                           && window.candidatePreview !== "")
+                        ? "<font color=\"#ffd166\"><u>"
+                          + window.candidatePreview + "</u></font>"
+                        : (window.sentPreview === ""
+                           && window.pendingPreview === "")
                         ? (window.symbols ? "記号レイヤー（タップ入力）"
                                           : "なぞって入力")
                         : "<font color=\"#ffffff\">" + window.sentPreview
@@ -471,7 +615,7 @@ ApplicationWindow {
                 ToolButton {
                     text: "送信:" + window.sendModeLabel()
                     Accessible.name: "送信モード切替"
-                    Accessible.description: "即時、標準（1キー遅延）、精度優先（3キー保留）"
+                    Accessible.description: "即時、標準（1キー遅延）、精度優先（単語単位保留＋辞書照合）"
                     onClicked: window.cycleSendMode()
                 }
                 ToolButton {
@@ -530,6 +674,41 @@ ApplicationWindow {
                 Accessible.name: "軌跡記録ファイルを削除"
                 Accessible.description: "記録ファイルを削除し、記録中なら停止します"
                 onClicked: KeyboardBridge.deleteTraceLog()
+            }
+        }
+
+        // Candidate bar (accuracy mode): shown only when the top
+        // candidates are close or the word looks unknown. The
+        // deterministic output is included as a fallback choice.
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.preferredHeight: window.candidateChoices.length > 0
+                                    ? 46 : 0
+            visible: window.candidateChoices.length > 0
+            spacing: 6
+            Repeater {
+                model: window.candidateChoices
+                delegate: Button {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    text: modelData.reading
+                          + (modelData.fallback ? "（そのまま）" : "")
+                          + "\n" + modelData.word
+                    font.pixelSize: 13
+                    Accessible.name: "候補 " + modelData.reading
+                                     + " " + modelData.word
+                    onClicked: window.sendChosen(modelData.word)
+                }
+            }
+            Button {
+                Layout.fillHeight: true
+                text: "取消"
+                Accessible.name: "候補を取消"
+                onClicked: {
+                    window.clearCandidates()
+                    window.clearPreview()
+                }
             }
         }
 

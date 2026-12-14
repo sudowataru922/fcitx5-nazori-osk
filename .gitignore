@@ -2,3 +2,5 @@
 *.user
 *.swp
 # Documentation is intentionally tracked; do not add docs/ here.
+# Generated rough-trace dictionary (tools/generate-dictionary.py)
+/tools/generated/

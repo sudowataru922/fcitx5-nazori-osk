@@ -6,8 +6,10 @@
 class QObject;
 
 // Registration of a KWin window rule that forces this app's window to
-// stay above others ("keep above"). Qt's WindowStaysOnTopHint is ignored
-// by KWin on Wayland, so the rule in kwinrulesrc is what actually works.
+// stay above others ("keep above") and to never accept keyboard focus
+// (acceptfocus=false, forced), so focus stays in the target app. Qt's
+// WindowStaysOnTopHint is ignored by KWin on Wayland, so the rule in
+// kwinrulesrc is what actually works.
 //
 // The INI manipulation preserves the existing file as much as practical:
 // comments, section order and other rules are kept, and the rule-list
@@ -20,7 +22,7 @@ class QObject;
 namespace KWinRule {
 
 enum class Status {
-    AlreadyPresent, // matching keep-above rule exists; file untouched
+    AlreadyPresent, // effective rule(s) exist; file untouched
     Installed,      // a new rule section was added
     Updated,        // an existing matching rule was fixed in place
     Error,
@@ -57,8 +59,19 @@ bool isKdeSession();
 bool hasKeepAboveRule(const QString &configPath, const QString &wmClass,
                       const QString &title, QString *error = nullptr);
 
-// Ensure a keep-above rule exists, creating or updating it as needed.
-// Existing rules are never deleted. When an existing non-empty file is
+// Whether both halves of the window rule are effective: keep-above and
+// acceptfocus=false (forced). They may live in separate rules, e.g. a
+// manual "Accept focus: No / Force" rule next to our keep-above rule.
+// Read-only; never modifies the file.
+bool hasWindowRule(const QString &configPath, const QString &wmClass,
+                   const QString &title, QString *error = nullptr);
+
+// Ensure the window rule (keep-above + acceptfocus=false forced)
+// exists, creating or updating it as needed. A matching rule that
+// predates the acceptfocus property is migrated in place; a manual
+// acceptfocus rule is respected and never duplicated, as is an
+// explicit user choice to force acceptfocus=true. Existing rules are
+// never deleted. When an existing non-empty file is
 // modified, a one-time backup is copied to
 // "<configPath>.kana-nazori.bak" (only if that backup does not exist yet).
 Result installKeepAboveRule(const QString &configPath, const QString &wmClass,

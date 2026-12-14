@@ -4,6 +4,16 @@ cd "$(dirname "$0")/.."
 if command -v node >/dev/null 2>&1; then
     node --test tests/*.test.cjs
 fi
+# Rough-trace dictionary: generate the full Mozc dictionary once
+# (downloads ~60 MB, cached under tools/generated/cache). Failure is
+# non-fatal: the app then uses the bundled seed dictionary.
+# Opt out with KANA_NAZORI_NO_DICT_DOWNLOAD=1.
+if [ ! -f tools/generated/RoughDictionary.js ] \
+        && [ -z "${KANA_NAZORI_NO_DICT_DOWNLOAD:-}" ] \
+        && command -v python3 >/dev/null 2>&1; then
+    python3 tools/generate-dictionary.py || \
+        echo "warning: dictionary generation failed; using seed dictionary" >&2
+fi
 # Qt discovery: honor CMAKE_PREFIX_PATH / QT_PREFIX, otherwise look for an
 # aqtinstall tree (used in Muse's build environment). On the surface the
 # system Qt is found without any of this.

@@ -122,6 +122,22 @@ bool isTrueValue(const QString &value)
         || v == QStringLiteral("yes");
 }
 
+bool isFalseValue(const QString &value)
+{
+    const QString v = value.trimmed().toLower();
+    return v == QStringLiteral("false") || v == QStringLiteral("0")
+        || v == QStringLiteral("no");
+}
+
+// KWin rule enforcement values (Rules enum): Unused=0, DontAffect=1,
+// Force=2, Apply=3, Remember=4, ApplyNow=5, ForceTemporarily=6.
+// acceptfocus is a ForceRule property, so only Force (2) and
+// ForceTemporarily (6) actually enforce the value.
+bool isForceRuleValue(const QString &value)
+{
+    return value == QStringLiteral("2") || value == QStringLiteral("6");
+}
+
 QStringList parseIdList(const QString &value)
 {
     QStringList ids;
@@ -218,6 +234,13 @@ struct Match {
     QString ruleId;
     bool owned = false;     // our description marker or wmclass match
     bool keepAbove = false; // above=true (and force, for owned rules)
+    // acceptfocus=false enforced (force for owned rules; a manual
+    // title-only rule with acceptfocus=false counts as the user's
+    // explicit choice, mirroring keepAbove).
+    bool noAcceptFocus = false;
+    // The user explicitly forced acceptfocus=true somewhere; respect
+    // that choice instead of fighting it with our own rule.
+    bool forcedAcceptFocus = false;
 };
 
 QList<Match> findMatches(const IniFile &ini, const QString &wmClass,
@@ -250,6 +273,14 @@ QList<Match> findMatches(const IniFile &ini, const QString &wmClass,
         // For a user's manual title-only rule, above=true is their
         // explicit choice; respect it without rewriting their rule.
         match.keepAbove = above && (!match.owned || aboveRule == QStringLiteral("2"));
+        const QString acceptFocus =
+            ini.value(section, QStringLiteral("acceptfocus"));
+        const QString acceptFocusRule =
+            ini.value(section, QStringLiteral("acceptfocusrule"));
+        match.noAcceptFocus = isFalseValue(acceptFocus)
+            && (!match.owned || isForceRuleValue(acceptFocusRule));
+        match.forcedAcceptFocus = isTrueValue(acceptFocus)
+            && isForceRuleValue(acceptFocusRule);
         matches.append(match);
     }
     return matches;
@@ -375,6 +406,26 @@ bool hasKeepAboveRule(const QString &configPath, const QString &wmClass,
     return false;
 }
 
+bool hasWindowRule(const QString &configPath, const QString &wmClass,
+                   const QString &title, QString *error)
+{
+    const Loaded loaded = loadIni(configPath);
+    if (!loaded.error.isEmpty()) {
+        if (error)
+            *error = loaded.error;
+        return false;
+    }
+    bool keepAbove = false;
+    bool noAcceptFocus = false;
+    for (const Match &match : findMatches(loaded.ini, wmClass, title)) {
+        if (!isListed(loaded.ini, match.ruleId))
+            continue;
+        keepAbove = keepAbove || match.keepAbove;
+        noAcceptFocus = noAcceptFocus || match.noAcceptFocus;
+    }
+    return keepAbove && noAcceptFocus;
+}
+
 Result installKeepAboveRule(const QString &configPath, const QString &wmClass,
                             const QString &title)
 {
@@ -387,27 +438,68 @@ Result installKeepAboveRule(const QString &configPath, const QString &wmClass,
     IniFile &ini = loaded.ini;
     const QList<Match> matches = findMatches(ini, wmClass, title);
 
-    // Already effective (ours, or the user's manual rule)? Done.
+    // Already effective? Keep-above and no-accept-focus may live in
+    // the same rule (ours) or in separate rules (e.g. the user added
+    // "Accept focus: No / Force" manually via the title bar). Either
+    // way, touch nothing and do not add a duplicate.
+    bool keepAboveEffective = false;
+    bool noAcceptFocusEffective = false;
+    bool userForcedAcceptFocus = false;
+    QString effectiveRuleId;
     for (const Match &match : matches) {
-        if (match.keepAbove && isListed(ini, match.ruleId)) {
-            result.status = Status::AlreadyPresent;
-            result.ruleId = match.ruleId;
-            return result;
+        if (!isListed(ini, match.ruleId))
+            continue;
+        if (match.keepAbove) {
+            keepAboveEffective = true;
+            effectiveRuleId = match.ruleId;
         }
+        noAcceptFocusEffective =
+            noAcceptFocusEffective || match.noAcceptFocus;
+        userForcedAcceptFocus =
+            userForcedAcceptFocus || match.forcedAcceptFocus;
+    }
+    if (keepAboveEffective
+        && (noAcceptFocusEffective || userForcedAcceptFocus)) {
+        result.status = Status::AlreadyPresent;
+        result.ruleId = effectiveRuleId;
+        return result;
     }
 
-    // An owned/matching rule exists but is not forcing keep-above (or
-    // is not listed): fix it in place instead of adding a duplicate.
+    // A matching rule exists but is incomplete (missing keep-above,
+    // missing acceptfocus=false, or not listed): fix it in place
+    // instead of adding a duplicate. This is also the migration path
+    // for rules registered before acceptfocus was included. Prefer a
+    // rule we own; otherwise update the user's matching rule, adding
+    // only the missing properties and leaving their other choices
+    // (e.g. a non-Force aboverule) untouched.
+    const Match *target = nullptr;
     for (const Match &match : matches) {
-        if (!match.owned)
-            continue;
+        if (match.owned) {
+            target = &match;
+            break;
+        }
+    }
+    if (!target && !matches.isEmpty())
+        target = &matches.first();
+    if (target) {
         bool changed = false;
-        changed = ini.setValue(match.ruleId, QStringLiteral("above"),
-                               QStringLiteral("true")) || changed;
-        changed = ini.setValue(match.ruleId, QStringLiteral("aboverule"),
-                               QStringLiteral("2")) || changed;
-        changed = ensureListed(ini, match.ruleId) || changed;
-        result.ruleId = match.ruleId;
+        if (target->owned || !target->keepAbove) {
+            changed = ini.setValue(target->ruleId, QStringLiteral("above"),
+                                   QStringLiteral("true")) || changed;
+            changed = ini.setValue(target->ruleId,
+                                   QStringLiteral("aboverule"),
+                                   QStringLiteral("2")) || changed;
+        }
+        if (!userForcedAcceptFocus && !noAcceptFocusEffective) {
+            changed = ini.setValue(target->ruleId,
+                                   QStringLiteral("acceptfocus"),
+                                   QStringLiteral("false")) || changed;
+            changed = ini.setValue(target->ruleId,
+                                   QStringLiteral("acceptfocusrule"),
+                                   QStringLiteral("2")) || changed;
+        }
+        changed = ensureListed(ini, target->ruleId) || changed;
+        result.ruleId = target->ruleId;
         if (!changed) {
             result.status = Status::AlreadyPresent;
             return result;
@@ -452,6 +544,9 @@ Result installKeepAboveRule(const QString &configPath, const QString &wmClass,
     ini.lines.append(QStringLiteral("titlematch=2"));
     ini.lines.append(QStringLiteral("above=true"));
     ini.lines.append(QStringLiteral("aboverule=2"));
+    // The OSK must never take keyboard focus from the target app.
+    ini.lines.append(QStringLiteral("acceptfocus=false"));
+    ini.lines.append(QStringLiteral("acceptfocusrule=2"));
     ini.parse();
     ensureListed(ini, ruleId);
 

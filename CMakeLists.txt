@@ -7,10 +7,25 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Quick DBus)
 qt_standard_project_setup(REQUIRES 6.5)
 
 qt_add_executable(kana-nazori main.cpp kwinrule.cpp kwinrule.h tracelog.cpp tracelog.h)
+# Rough-trace dictionary: prefer the generated Mozc dictionary
+# (tools/generate-dictionary.py, gitignored) and fall back to the
+# bundled hand-written seed dictionary.
+set(ROUGH_DICTIONARY_JS ${CMAKE_CURRENT_SOURCE_DIR}/RoughDictionary.js)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/generated/RoughDictionary.js)
+    set(ROUGH_DICTIONARY_JS
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/generated/RoughDictionary.js)
+    message(STATUS "Rough dictionary: generated Mozc dictionary")
+else()
+    message(STATUS "Rough dictionary: bundled seed only; run "
+                   "tools/generate-dictionary.py for the full dictionary")
+endif()
+set_source_files_properties(${ROUGH_DICTIONARY_JS}
+    PROPERTIES QT_RESOURCE_ALIAS RoughDictionary.js)
 qt_add_qml_module(kana-nazori
     URI KanaNazori
     VERSION 1.0
-    QML_FILES main.qml NazoriKey.qml NazoriLogic.js
+    QML_FILES main.qml NazoriKey.qml NazoriLogic.js RoughLogic.js
+              ${ROUGH_DICTIONARY_JS}
 )
 target_link_libraries(kana-nazori PRIVATE Qt6::Quick Qt6::DBus)
 
@@ -32,3 +47,5 @@ install(CODE [[
 "[Desktop Entry]\nType=Application\nName=なぞり入力\nName[en]=Kana Nazori\nComment=QWERTYなぞり入力OSK\nExec=${CMAKE_INSTALL_PREFIX}/bin/kana-nazori\nIcon=kana-nazori\nTerminal=false\nCategories=Utility;Accessibility;\nKeywords=japanese;romaji;keyboard;osk;fcitx;glide;\nX-KDE-StartupNotify=false\n")
 ]])
 install(FILES packaging/kana-nazori.svg DESTINATION share/icons/hicolor/scalable/apps)
+install(FILES tools/DICTIONARY-LICENSE.txt
+        DESTINATION share/doc/kana-nazori)
