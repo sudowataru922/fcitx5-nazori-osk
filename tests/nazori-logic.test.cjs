@@ -106,6 +106,36 @@ test("pass-through keys are suppressed on long straight crossings", () => {
     assert.equal(decode("keyboard").text, "keyboard");
 });
 
+test("tesuto in one gesture does not pick up the y between u and t", () => {
+    // On-device regression (2026-12-14): tracing テスト in one gesture
+    // produced テスyと. The y sits on the straight u->t leg, just before
+    // the intended t, so deceleration toward t (and duplicate heartbeat
+    // samples from the UI's 20ms still-timer) made it look like a
+    // deceleration stop.
+    for (const mode of ["dwell", "slow", "constant"])
+        for (const speed of [6, 8, 12])
+            assert.equal(decode("tesuto", { mode, speed }).text, "tesuto",
+                         `${mode} ${speed}`);
+    // Same traces with a duplicate of the previous sample interleaved
+    // halfway between touch samples, simulating the still-timer pushing
+    // the last position while the finger moves. At speed 6 this used to
+    // decode as tesyuto (slow) and tresuytyuio (constant/dwell).
+    const withHeartbeat = (mode, speed) => {
+        const base = F.makeTrace("tesuto", { mode, speed, dt: 16 });
+        const dup = [];
+        base.forEach((s, i) => {
+            dup.push(s);
+            if (i < base.length - 1)
+                dup.push({ t: s.t + 8, x: s.x, y: s.y });
+        });
+        return L.decodeTrace(dup).text;
+    };
+    for (const mode of ["dwell", "slow", "constant"])
+        for (const speed of [6, 8, 12])
+            assert.equal(withHeartbeat(mode, speed), "tesuto",
+                         `heartbeat ${mode} ${speed}`);
+});
+
 test("same-key repeats come from extended dwell (kk, nn, tt, ll)", () => {
     for (const w of ["gakkou", "konnichiha", "zutto", "hello"])
         assert.equal(decode(w).text, w, w);

@@ -36,13 +36,17 @@ var DEFAULT_PARAMS = {
     turnDeg: 60,            // direction change that confirms a waypoint key
     tentativeTurnDeg: 35,   // weaker turn: keep as tentative pending entry
     decelRatio: 0.5,        // min speed <= ratio * surrounding speed = decel
-    decelAbsSpeed: 4.0,     // ...and min speed must be below this absolute cap
+    decelAbsSpeed: 5.0,     // ...and min speed must be below this absolute cap
+                            // (windowed speed; see speedWindowMs)
     centerDist: 0.35,       // closest approach to key center for turn/decel
     minStayMs: 30,          // shortest stay that turn/decel can confirm
     cooldownMs: 120,        // same-key re-confirmation suppression window
     hysteresis: 0.1,        // key rect expansion while staying in a key
     gapGraceMs: 80,         // brief gap/aux crossing before a stay is closed
     smoothWindow: 3,        // moving-average window for sample positions
+    speedWindowMs: 30,      // velocity is displacement over this window, so
+                            // duplicate heartbeat samples (the UI pushes the
+                            // last position every 20ms) cannot fake a stop
     cancelY: -0.6           // y above this (key units) is the cancel zone
 };
 
@@ -50,13 +54,13 @@ var PRESETS = {
     // Fewer false pickups; the finger must stop / turn more clearly.
     careful: {
         dwellMs: 120, stillSpeed: 1.2, turnDeg: 75, tentativeTurnDeg: 45,
-        decelRatio: 0.4, decelAbsSpeed: 3.0, centerDist: 0.30
+        decelRatio: 0.4, decelAbsSpeed: 4.0, centerDist: 0.30
     },
     standard: {},
     // Faster tracing; weaker dwell/turn evidence is enough.
     fast: {
         dwellMs: 60, stillSpeed: 3.0, turnDeg: 45, tentativeTurnDeg: 28,
-        decelRatio: 0.65, decelAbsSpeed: 5.0, centerDist: 0.45
+        decelRatio: 0.65, decelAbsSpeed: 6.5, centerDist: 0.45
     }
 };
 
@@ -309,6 +313,7 @@ function createDecoder(options) {
     var cancelled = false;
     var startT = 0, startX = 0, startY = 0, maxMove = 0;
     var rawWindow = [];   // recent raw positions for smoothing
+    var posHistory = [];  // recent smoothed positions for windowed velocity
     var last = null;      // {t, x, y, vx, vy, speed} smoothed
     var stay = null;      // current key stay being tracked
     var inCancelZone = false;
@@ -421,7 +426,9 @@ function createDecoder(options) {
             key: key, enterT: sample.t, lastT: sample.t,
             entryVx: sample.vx, entryVy: sample.vy, entrySpeed: entrySpeed,
             minDist: dist(sample.x, sample.y, key.cx, key.cy),
-            minSpeed: sample.speed, stillTime: 0,
+            minSpeed: sample.windowSpeed,
+            minSpeedDist: dist(sample.x, sample.y, key.cx, key.cy),
+            stillTime: 0,
             confirmedCount: 0, repeats: 0,
             exitingSince: null, exitVx: 0, exitVy: 0, exitSpeed: 0
         };
@@ -438,9 +445,10 @@ function createDecoder(options) {
         var duration = s.lastT - s.enterT;
         var exitVx = s.exitingSince != null ? s.exitVx : sample.vx;
         var exitVy = s.exitingSince != null ? s.exitVy : sample.vy;
-        var exitSpeed = s.exitingSince != null ? s.exitSpeed : sample.speed;
+        var exitSpeed = s.exitingSince != null ? s.exitSpeed
+                                               : sample.windowSpeed;
         var turn = angleDeg(s.entryVx, s.entryVy, exitVx, exitVy);
-        var surrounding = Math.max(s.entrySpeed, exitSpeed);
+        var surrounding = Math.min(s.entrySpeed, exitSpeed);
         var nearCenter = s.minDist <= params.centerDist;
 
         if (isEnd && endInside) {
@@ -458,6 +466,7 @@ function createDecoder(options) {
             return;
         }
         if (duration >= params.minStayMs && nearCenter &&
+            s.minSpeedDist <= params.centerDist + 0.1 &&
             s.minSpeed <= params.decelAbsSpeed &&
             surrounding > 1 && s.minSpeed <= params.decelRatio * surrounding) {
             addEntry(events, { key: s.key.id,
@@ -489,8 +498,9 @@ function createDecoder(options) {
         inCancelZone = !!sample.cancelZone || sample.y < params.cancelY;
         if (inCancelZone) {
             rawWindow = [];
+            posHistory = [];
             last = { t: sample.t, x: sample.x, y: sample.y,
-                     vx: 0, vy: 0, speed: 0 };
+                     vx: 0, vy: 0, speed: 0, windowSpeed: 0 };
             return events;
         }
 
@@ -507,8 +517,25 @@ function createDecoder(options) {
             vy = (sy - last.y) / dt * 1000;
             speed = Math.sqrt(vx * vx + vy * vy);
         }
-        var cur = { t: sample.t, x: sx, y: sy, vx: vx, vy: vy, speed: speed };
-        var prevSpeed = last ? last.speed : 0;
+        // Windowed speed magnitude: displacement over the last
+        // speedWindowMs. Instantaneous sample-to-sample speed collapses
+        // on duplicate heartbeat samples (the UI pushes the last position
+        // every 20ms), which made pass-through keys look like deceleration
+        // stops (extra "y" in on-device "tesuto"). Direction vectors and
+        // dwell still-time keep the instantaneous values, whose lag-free
+        // response turn/dwell detection depends on.
+        posHistory.push({ t: sample.t, x: sx, y: sy });
+        while (posHistory.length > 1 &&
+               posHistory[1].t <= sample.t - params.speedWindowMs)
+            posHistory.shift();
+        var ref = posHistory[0];
+        var histDt = sample.t - ref.t;
+        var windowSpeed = speed;
+        if (histDt >= 10)
+            windowSpeed = dist(sx, sy, ref.x, ref.y) / histDt * 1000;
+        var cur = { t: sample.t, x: sx, y: sy, vx: vx, vy: vy,
+                    speed: speed, windowSpeed: windowSpeed };
+        var prevSpeed = last ? last.windowSpeed : 0;
         last = cur;
 
         // Key attribution with hysteresis around the current stay.
@@ -530,13 +557,14 @@ function createDecoder(options) {
         if (stay && !key) {
             if (stay.exitingSince == null) {
                 stay.exitingSince = sample.t;
-                stay.exitVx = vx; stay.exitVy = vy; stay.exitSpeed = speed;
+                stay.exitVx = vx; stay.exitVy = vy;
+                stay.exitSpeed = windowSpeed;
             } else if (sample.t - stay.exitingSince >= params.gapGraceMs) {
                 finalizeStay(events, cur, false, false);
             }
         }
         if (!stay && key) {
-            stay = newStay(key, cur, Math.max(prevSpeed, speed));
+            stay = newStay(key, cur, Math.max(prevSpeed, windowSpeed));
             if (!sawStartKey) {
                 sawStartKey = true;
                 stay.confirmedCount = 1;
@@ -555,7 +583,11 @@ function createDecoder(options) {
             stay.minDist = Math.min(stay.minDist,
                                     dist(sx, sy, stay.key.cx, stay.key.cy));
             if (dt > 0) {
-                stay.minSpeed = Math.min(stay.minSpeed, speed);
+                if (windowSpeed < stay.minSpeed) {
+                    stay.minSpeed = windowSpeed;
+                    stay.minSpeedDist = dist(sx, sy,
+                                             stay.key.cx, stay.key.cy);
+                }
                 var stillDt = Math.min(dt, 50);
                 if (speed < params.stillSpeed) stay.stillTime += stillDt;
                 else stay.stillTime = Math.max(0, stay.stillTime - stillDt);
@@ -647,7 +679,8 @@ function createDecoder(options) {
                     last.x >= stay.key.x && last.x < stay.key.x + stay.key.w &&
                     last.y >= stay.key.y && last.y < stay.key.y + stay.key.h;
                 finalizeStay(events, last || { t: startT, x: startX, y: startY,
-                                               vx: 0, vy: 0, speed: 0 },
+                                               vx: 0, vy: 0, speed: 0,
+                                               windowSpeed: 0 },
                              true, !!endInside);
             }
             // Drop unresolved tentative entries; send the rest.
