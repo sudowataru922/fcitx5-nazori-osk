@@ -13,8 +13,9 @@ Surface Go 4（Arch Linux / KDE Plasma / Wayland）上で使う、QWERTY配列�
 - ✅ 判定コア（配置モデル、ストリーミング判定、保留区間、感度プリセット、ローマ字チェック）と合成軌跡テスト27件（`NazoriLogic.js`, `tests/`）
 - ✅ アプリ本体：QWERTY盤面、軌跡描画、プレビュー、キャンセルゾーン、補助キー、数字・記号レイヤー、uinput/ydotool入力バックエンド、KWin最前面ルール自動登録、設定保存（タスクT1-1, T3, T4, T5-1/2, T6-1/2）
 - ✅ 軌跡記録opt-in（T6-3）と実機評価手順書・記録テンプレート（T7-1）
+- ✅ 大雑把認識の調査とオフライン試作（T8-1）: 実機軌跡69件で決定論的判定39.1%に対し辞書＋幾何スコアが候補1位98.6%（小規模辞書での上限見積もり）。[docs/05-rough-recognition.md](docs/05-rough-recognition.md)
 - ⬜ 実機評価と閾値調整（T7-2以降）、記号割当の実機確認（T5-3）
-- ⬜ 大雑把ななぞりの推測認識（T8、最終目標）、英語モード（T9）
+- ⬜ 大雑把ななぞりの推測認識の本体組み込み（T8-2以降、最終目標）、英語モード（T9）
 - リポジトリ: [sudowataru922/fcitx5-nazori-osk](https://github.com/sudowataru922/fcitx5-nazori-osk)（public）
 
 ## ドキュメント
@@ -26,6 +27,7 @@ Surface Go 4（Arch Linux / KDE Plasma / Wayland）上で使う、QWERTY配列�
 | [docs/03-tasks.md](docs/03-tasks.md) | タスク分割：実装順序、依存関係、完了条件、Muse側／実機側の分担 | v0.2 たたき台 |
 | [docs/04-evaluation.md](docs/04-evaluation.md) | 実機評価手順書：固定フレーズ集（単語20＋短文5）、測定・集計・フリック比較・失敗例の返し方 | T7-1 |
 | [docs/evaluation-record-template.md](docs/evaluation-record-template.md) / [docs/evaluation-record-template.csv](docs/evaluation-record-template.csv) | 評価記録テンプレート（Markdown版／試行ごとのCSV版） | T7-1 |
+| [docs/05-rough-recognition.md](docs/05-rough-recognition.md) | 大雑把認識の調査：実機軌跡分析、読み辞書・ライセンス比較、SHARK2式試作の評価、統合方式、次タスク | T8-1 |
 
 ## 依存関係とビルド
 
