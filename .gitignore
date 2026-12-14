@@ -1,0 +1,4 @@
+/build/
+*.user
+*.swp
+# Documentation is intentionally tracked; do not add docs/ here.

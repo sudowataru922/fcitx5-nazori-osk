@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=なぞり入力
+Name[en]=Kana Nazori
+Comment=QWERTYなぞり入力OSK
+Exec=kana-nazori
+Icon=kana-nazori
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=japanese;romaji;keyboard;osk;fcitx;glide;
+X-KDE-StartupNotify=false
